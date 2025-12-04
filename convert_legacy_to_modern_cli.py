@@ -4,7 +4,6 @@ import sys
 
 # ---------- Loader / Dumper to preserve order ----------
 def ordered_loader():
-    """YAML loader that preserves the order of keys."""
     class OrderedLoader(yaml.SafeLoader):
         pass
 
@@ -19,7 +18,6 @@ def ordered_loader():
     return OrderedLoader
 
 def ordered_dumper():
-    """YAML dumper that preserves the order of keys."""
     class OrderedDumper(yaml.Dumper):
         pass
 
@@ -42,67 +40,49 @@ class OneLineDumper(ordered_dumper()):
     def represent_scalar(self, tag, value, style=None):
         return super().represent_scalar(tag, value, style='')
 
-# ---------- Convert a single sensor ----------
-def convert_single_sensor(entity_id, config):
+# ---------- Convert a single entity ----------
+def convert_single_entity(entity_id, config, flat=False):
     """
-    Convert a single legacy template sensor to the new format.
-    Returns an OrderedDict or None if conversion fails.
+    Convert a single legacy template entity to the new format.
+    If flat=True, it is a flat platform (no domain key)
     """
     try:
         new_item = OrderedDict()
 
-        if "unit_of_measurement" in config:
-            new_item["unit_of_measurement"] = config["unit_of_measurement"]
+        # Map fields ending with _template to new keys
+        for key, val in config.items():
+            if key.endswith("_template"):
+                new_key = key.replace("_template", "")
+                new_item[new_key] = one_line(val)
+            elif key != "friendly_name":
+                new_item[key] = val  # Copy other fields as-is
 
-        new_item["default_entity_id"] = f"sensor.{entity_id}"
-
+        # friendly_name -> name
         if "friendly_name" in config:
             new_item["name"] = config["friendly_name"]
 
-        if "value_template" in config:
-            state_val = config["value_template"]
-            # Preserve original quotes, single line only
-            state_val = one_line(state_val)
-            new_item["state"] = state_val
-        else:
-            return None  # Cannot convert without value_template
-
-        if "icon_template" in config:
-            icon_val = config["icon_template"]
-            new_item["icon"] = one_line(icon_val)
-
-        if "attribute_templates" in config:
-            attrs = OrderedDict()
-            for key, val in config["attribute_templates"].items():
-                attrs[key] = one_line(val)
-            new_item["attributes"] = attrs
+        # default_entity_id only for nested sensors, not flat platforms
+        if not flat and entity_id:
+            new_item["default_entity_id"] = f"sensor.{entity_id}"
 
         return new_item
 
     except Exception:
         return None
 
-# ---------- Detect domain (sensor type) ----------
+# ---------- Detect domain (platform type) ----------
 def detect_domain(legacy_dict):
     """
-    Detect the domain (sensor type) from the first key of the legacy YAML.
+    Detect the domain (platform type) from the first key of the legacy YAML.
     Returns the domain as string, or None if not found.
     """
     first_key = next(iter(legacy_dict))
-    if first_key in ["sensor", "binary_sensor", "switch", "number", "select", "input_boolean"]:
+    if first_key in ['alarm_control_panel', ' binary_sensor', ' cover', ' fan', ' light', ' lock', ' sensor', ' switch', ' vacuum', ' weather']:
         return first_key
     return None
 
 # ---------- Convert the entire legacy YAML ----------
 def convert_legacy_to_modern(legacy_yaml):
-    """
-    Convert the full legacy YAML dictionary to modern format.
-    Returns:
-        modern_yaml: OrderedDict with converted sensors
-        total: total number of sensors found
-        converted: number of successfully converted sensors
-        failed: list of sensor IDs that failed conversion
-    """
     modern_list = []
     total = 0
     converted = 0
@@ -111,51 +91,40 @@ def convert_legacy_to_modern(legacy_yaml):
     domain = detect_domain(legacy_yaml)
 
     if domain:
-        # Entities under a clear domain (sensor, binary_sensor, etc.)
-        for entity_id, config in legacy_yaml[domain].items():
+        # Nested structure with domain key
+        entities = legacy_yaml[domain] if isinstance(legacy_yaml[domain], dict) else legacy_yaml
+        for entity_id, config in entities.items():
             total += 1
-            item = convert_single_sensor(entity_id, config)
+            item = convert_single_entity(entity_id, config, flat=False)
             if item:
                 modern_list.append(item)
                 converted += 1
             else:
                 failed.append(entity_id)
+        modern_yaml = OrderedDict({"template": OrderedDict({domain: modern_list})})
     else:
-        # Flat structure without domain
+        # Flat structure
         for entity_id, config in legacy_yaml.items():
-            if isinstance(config, dict) and "value_template" in config:
+            if isinstance(config, dict):
                 total += 1
-                item = convert_single_sensor(entity_id, config)
+                item = convert_single_entity(entity_id, config, flat=True)
                 if item:
                     modern_list.append(item)
                     converted += 1
                 else:
                     failed.append(entity_id)
-
-    # Build the final structure
-    if domain:
-        modern_yaml = OrderedDict({
-            "template": OrderedDict({
-                domain: modern_list
-            })
-        })
-    else:
-        modern_yaml = OrderedDict({
-            "template": modern_list
-        })
+        modern_yaml = OrderedDict({"template": modern_list})
 
     return modern_yaml, total, converted, failed
 
 # ---------- Main program ----------
 if __name__ == "__main__":
-    # Check for command-line argument
     if len(sys.argv) < 2:
         print("Usage: python convert_legacy_to_modern_cli.py <legacy_yaml_file>")
         sys.exit(1)
 
     input_file = sys.argv[1]
 
-    # Load legacy YAML
     try:
         with open(input_file, "r", encoding="utf-8") as file:
             legacy_yaml = yaml.load(file, Loader=ordered_loader())
@@ -163,10 +132,8 @@ if __name__ == "__main__":
         print(f"Error reading file '{input_file}': {e}")
         sys.exit(1)
 
-    # Convert
     modern_yaml, total, converted, failed = convert_legacy_to_modern(legacy_yaml)
 
-    # Write output
     output_file = "modern.yaml"
     try:
         with open(output_file, "w", encoding="utf-8") as file:
@@ -181,15 +148,13 @@ if __name__ == "__main__":
         print(f"Error writing file '{output_file}': {e}")
         sys.exit(1)
 
-    # Print summary
     print("===== Conversion Summary =====")
-    print(f"Total sensors found: {total}")
-    print(f"Sensors successfully converted: {converted}")
-    print(f"Sensors failed to convert: {len(failed)}")
-
+    print(f"Total entities found: {total}")
+    print(f"Entities successfully converted: {converted}")
+    print(f"Entities failed to convert: {len(failed)}")
     if failed:
-        print("List of sensors that failed conversion:")
+        print("List of entities that failed conversion:")
         for f in failed:
             print(f" - {f}")
     else:
-        print("✔ All sensors were successfully converted!")
+        print("✔ All entities were successfully converted!")
